@@ -16,6 +16,7 @@ const { validate, schemas } = require('../validation');
 const pages = require('../views/pages');
 const cartViews = require('../views/cart');
 const { layout } = require('../views/layout');
+const { formatPrice } = require('../views/helpers');
 const { normalizeLocale, DEFAULT_LOCALE } = require('../i18n');
 const logger = require('../logger');
 
@@ -259,20 +260,74 @@ function catalogHandler(req, res) {
      unset: anything other than an explicit true keeps the full catalogue. */
   const inStock = req.query.stock === 'in';
 
+  // Price filter bounds
+  const priceMinRaw = req.query.priceMin;
+  const priceMaxRaw = req.query.priceMax;
+  let priceMin = null;
+  let priceMax = null;
+  if (priceMinRaw !== undefined && priceMinRaw !== '') {
+    priceMin = Number(priceMinRaw);
+    if (!Number.isFinite(priceMin) || priceMin < 0) priceMin = null;
+  }
+  if (priceMaxRaw !== undefined && priceMaxRaw !== '') {
+    priceMax = Number(priceMaxRaw);
+    if (!Number.isFinite(priceMax) || priceMax < 0) priceMax = null;
+  }
+  if (priceMin !== null && priceMax !== null && priceMin > priceMax) {
+    [priceMin, priceMax] = [priceMax, priceMin];
+  }
+
+  // Brand filter (comma-separated list)
+  const brandFilterRaw = String(req.query.brand || '').trim();
+  const activeBrands = brandFilterRaw ? brandFilterRaw.split(',').map((b) => b.trim()).filter(Boolean) : [];
+
   const list = store.listProducts({
     q,
     category: category ? category.slug : '',
     sort,
     inStock,
+    priceMin,
+    priceMax,
+    brand: brandFilterRaw || '',
     page: req.query.page,
     perPage,
   });
+
+  // Compute the price range from the full category (before price filter),
+  // so the filter shows the actual available range.
+  const fullList = store.listProducts({
+    q,
+    category: category ? category.slug : '',
+    sort,
+    inStock,
+    brand: brandFilterRaw || '',
+    perPage: 500,
+  });
+  const allPrices = fullList.items.map((p) => p.price).filter((p) => Number.isFinite(p));
+  const priceRange = {
+    min: allPrices.length ? Math.min(...allPrices) : 0,
+    max: allPrices.length ? Math.max(...allPrices) : 0,
+  };
+
+  // Compute brand list with counts from the full category (before brand filter)
+  const brandCounts = {};
+  fullList.items.forEach((p) => {
+    const b = p.brand || '';
+    if (b) brandCounts[b] = (brandCounts[b] || 0) + 1;
+  });
+  const brands = Object.entries(brandCounts)
+    .map(([name, count]) => ({ name, count }))
+    .sort((a, b) => b.count - a.count);
 
   const params = {
     q: q || undefined,
     category: category ? category.slug : undefined,
     sort,
     stock: inStock ? 'in' : undefined,
+    brand: brandFilterRaw || undefined,
+    priceMin: priceMin !== null ? priceMin : undefined,
+    priceMax: priceMax !== null ? priceMax : undefined,
+    lang: ctx.locale !== 'sq' ? ctx.locale : undefined,
   };
   return sendPage(req, res, {
     title: category ? category.name : null,
@@ -288,6 +343,11 @@ function catalogHandler(req, res) {
         inStock,
         basePath: '/produkte',
         params,
+        priceRange,
+        brands,
+        activeBrands,
+        priceMin,
+        priceMax,
       })
       .toString(),
   });
@@ -295,6 +355,53 @@ function catalogHandler(req, res) {
 
 router.get('/produkte', catalogHandler);
 router.get('/produkt', catalogHandler);
+
+/**
+ * Search suggestions API.
+ * Returns matching product names and categories for the header search
+ * autocomplete. Rate-limited and returns a small JSON payload so it is cheap
+ * to call on every keystroke (debounced client-side).
+ */
+router.get('/api/search', ratelimit.searchLimiter(), (req, res) => {
+  const q = String(req.query.q || '').trim().slice(0, 80);
+  const locale = resolveLocale(req, res);
+  if (!q) return res.json([]);
+
+  const needle = q.toLowerCase();
+  const results = [];
+  const seen = new Set();
+
+  const products = db.read().products.filter((p) => !p.hidden);
+  for (const p of products) {
+    if (results.length >= 8) break;
+    const name = locale === 'en' && p.nameEn ? p.nameEn : locale === 'de' && p.nameDe ? p.nameDe : p.name;
+    if (!name || seen.has(name)) continue;
+    if (String(name).toLowerCase().includes(needle)) {
+      const price = p.price ? formatPrice(p.price, p.currency) : '';
+      seen.add(name);
+      results.push({
+        name,
+        price,
+        image: p.image ? `/uploads/${p.image}` : '',
+        url: `/produkt/${p.slug}`,
+      });
+    }
+  }
+
+  // Add matching categories if we still have room.
+  if (results.length < 8) {
+    for (const cat of db.read().categories) {
+      if (results.length >= 8) break;
+      const name = locale === 'en' && cat.nameEn ? cat.nameEn : locale === 'de' && cat.nameDe ? cat.nameDe : cat.name;
+      if (name && !seen.has(name) && String(name).toLowerCase().includes(needle)) {
+        seen.add(name);
+        results.push({ name, price: '', image: '', url: `/kategoria/${cat.slug}` });
+      }
+    }
+  }
+
+  res.json(results);
+});
 
 /** Pretty category URLs. */
 router.get('/kategoria/:slug', (req, res, next) => {
@@ -758,6 +865,55 @@ router.get('/sitemap.xml', (req, res) => {
 router.get('/robots.txt', (req, res) => {
   const base = originFor(req);
   res.type('text/plain').send(`User-agent: *\nAllow: /\nDisallow: /admin\nSitemap: ${base}/sitemap.xml\n`);
+});
+
+/**
+ * Phase 8 — Diagnostic report endpoint.
+ *
+ * Receives consent-based diagnostic reports from the frontend self-repair
+ * system. Stores a minimal summary in memory (no personal data, no
+ * authentication tokens, no payment data). Generates a reference ID.
+ *
+ * This is rate-limited and only stores diagnostic metadata, never customer
+ * data. A production deployment would persist to a database with retention
+ * limits and admin access controls.
+ */
+router.post('/api/diagnostic', ratelimit.searchLimiter(), (req, res) => {
+  const body = req.body || {};
+
+  // Sanitize: only keep whitelisted fields, strip anything sensitive
+  const safeReport = {
+    consentStatus: String(body.consentStatus || '').slice(0, 20),
+    environment: {
+      os: body.environment && body.environment.os,
+      device: body.environment && body.environment.device,
+      browser: body.environment && body.environment.browser,
+      engine: body.environment && body.environment.engine,
+      viewport: body.environment && body.environment.viewport,
+      language: body.environment && body.environment.language,
+      websiteVersion: body.environment && body.environment.websiteVersion,
+    },
+    errors: Array.isArray(body.errors) ? body.errors.slice(0, 50).map((e) => ({
+      type: String(e.type || '').slice(0, 30),
+      message: String(e.message || '').slice(0, 200),
+      severity: String(e.severity || '').slice(0, 20),
+      page: String(e.page || '').slice(0, 200),
+      timestamp: String(e.timestamp || '').slice(0, 30),
+    })) : [],
+    repairAttempts: Array.isArray(body.repairAttempts) ? body.repairAttempts.slice(0, 20) : [],
+    websiteVersion: String(body.websiteVersion || 'unknown').slice(0, 30),
+    generatedAt: String(body.generatedAt || '').slice(0, 30),
+  };
+
+  // Generate a reference ID
+  const refId = 'diag_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+
+  // Store in memory (module-level, resets on restart — production would use a DB)
+  if (!global._diagnosticReports) global._diagnosticReports = [];
+  global._diagnosticReports.push({ id: refId, report: safeReport });
+  if (global._diagnosticReports.length > 1000) global._diagnosticReports.shift();
+
+  res.json({ ok: true, referenceId: refId });
 });
 
 module.exports = router;
