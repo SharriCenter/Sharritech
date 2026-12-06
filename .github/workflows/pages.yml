@@ -38,8 +38,11 @@ jobs:
       - name: Export the static storefront
         env:
           # Project pages live at /<repo>/; a custom domain would use an empty base.
-          SITE_BASE: /Sharritech
-          PUBLIC_ORIGIN: https://dardaniaelite.github.io
+          # Both are derived from the repository that runs the build, so a fork
+          # publishes correct canonical URLs, sitemap.xml and robots.txt instead
+          # of inheriting the upstream owner's domain.
+          SITE_BASE: /${{ github.event.repository.name }}
+          PUBLIC_ORIGIN: https://${{ github.repository_owner }}.github.io
         run: npm run build:static
 
       - name: Fail if the export has broken links
